@@ -751,7 +751,7 @@ void vi_tuning_mempool_alloc(enum cvi_isp_raw raw_num,
 	struct cvi_vip_isp_post_cfg **post_cfg,
 	struct cvi_vip_isp_be_cfg **be_cfg,
 	struct cvi_vip_isp_fe_cfg **fe_cfg);
-void vi_tuning_mempool_init(struct isp_ctx *ctx);
+int vi_tuning_mempool_init(struct isp_ctx *ctx);
 
 /*******************************************************************************
  *	Tuning modules update

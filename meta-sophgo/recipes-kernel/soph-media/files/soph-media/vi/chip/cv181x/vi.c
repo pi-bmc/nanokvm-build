@@ -2897,7 +2897,15 @@ int vi_start_streaming(struct cvi_vi_dev *vdev)
 
 	_vi_mempool_reset();
 
-	vi_tuning_buf_setup(ctx);
+	/*
+	 * Before any hardware is touched, so a failed tuning-pool allocation
+	 * (see vi_tuning_mempool_init) unwinds as a clean STREAMON error.
+	 */
+	rc = vi_tuning_buf_setup(ctx);
+	if (rc) {
+		vi_pr(VI_ERR, "tuning buffer setup failed (%d)\n", rc);
+		return rc;
+	}
 	vi_tuning_buf_clear(ctx);
 
 	isp_reset(&vdev->ctx);
@@ -5943,6 +5951,8 @@ static long _vi_g_ctrl(struct cvi_vi_dev *vdev, struct vi_ext_control *p)
 		u32 size;
 
 		rc = vi_tuning_buf_setup(ctx);
+		if (rc)
+			break;
 
 		tun_addr = vi_get_tuning_buf_addr(&size);
 

@@ -252,24 +252,46 @@ int vi_tuning_sw_init(void)
 	return 0;
 }
 
-void vi_tuning_mempool_init(struct isp_ctx *ctx) {
+/*
+ * Allocate each enabled pipe's tuning pool once; it is kept across stream
+ * cycles and only freed on module unload (vi_tuning_mempool_destroy).
+ *
+ * The pool is a single physically contiguous kzalloc (its physical address is
+ * handed to the ISP), which for cv181x is an order-5 (128 KiB) request. On a
+ * board that has been up for weeks the buddy allocator can have no such block
+ * left -- seen with ~7 MB free but nothing above 64 KiB -- so this can fail.
+ *
+ * The vendor code recorded total_size even when the allocation failed, which
+ * both handed a NULL pool to vi_tuning_mempool_alloc/_clear (a NULL memset
+ * oops in STREAMON) and, because total_size != 0 is the "already allocated"
+ * test, made every later stream start skip the retry and oops again: one
+ * failed allocation killed HDMI capture until the next module reload. Now a
+ * failure leaves the slot untouched and is returned, so STREAMON fails with
+ * -ENOMEM and the next attempt tries the allocation again.
+ */
+int vi_tuning_mempool_init(struct isp_ctx *ctx) {
 	u32 total_size =
 		VI_ALIGN(sizeof(struct cvi_vip_isp_post_cfg)) +
 		VI_ALIGN(sizeof(struct cvi_vip_isp_be_cfg)) +
 		VI_ALIGN(sizeof(struct cvi_vip_isp_fe_cfg));
+	void *memory;
 	int i;
 
 	for (i = 0; i < ISP_PRERAW_VIRT_MAX; i++) {
 		if (!ctx->isp_pipe_enable[i] || tuning_buf_pool[i].total_size != 0)
 			continue;
 
-		tuning_buf_pool[i].memory = kzalloc(total_size, GFP_KERNEL | __GFP_RETRY_MAYFAIL);
-		if (!tuning_buf_pool[i].memory) {
-			vi_pr(VI_ERR, "tuning_buf pool alloc ion size(%u) fail\n", total_size);
+		memory = kzalloc(total_size, GFP_KERNEL | __GFP_RETRY_MAYFAIL);
+		if (!memory) {
+			vi_pr(VI_ERR, "tuning_buf pool[%d] alloc size(%u) fail\n", i, total_size);
+			return -ENOMEM;
 		}
+		tuning_buf_pool[i].memory = memory;
 		tuning_buf_pool[i].total_size = total_size;
 		tuning_buf_pool[i].is_allocated = 0;
 	}
+
+	return 0;
 }
 
 void vi_tuning_mempool_alloc(enum cvi_isp_raw raw_num,
@@ -300,7 +322,8 @@ void vi_tuning_mempool_clear(struct isp_ctx *ctx) {
 		if (!ctx->isp_pipe_enable[i])
 			continue;
 
-		if (tuning_buf_pool[i].total_size != 0) {
+		/* Backstop: never clear a pool that was not allocated. */
+		if (tuning_buf_pool[i].total_size != 0 && tuning_buf_pool[i].memory) {
 			tuning_buf_pool[i].is_allocated = 0;
 			memset(tuning_buf_pool[i].memory, 0, tuning_buf_pool[i].total_size);
 		}
@@ -332,8 +355,11 @@ int vi_tuning_buf_setup(struct isp_ctx *ctx)
 	static struct cvi_vip_isp_post_cfg *post_cfg[ISP_PRERAW_VIRT_MAX] = {NULL};
 	static struct cvi_vip_isp_be_cfg *be_cfg[ISP_PRERAW_VIRT_MAX] = {NULL};
 	static struct cvi_vip_isp_fe_cfg *fe_cfg[ISP_PRERAW_VIRT_MAX] = {NULL};
+	int rc;
 
-	vi_tuning_mempool_init(ctx);
+	rc = vi_tuning_mempool_init(ctx);
+	if (rc)
+		return rc;
 	// vi_tuning_mempool_clear(ctx);
 
 	for (i = 0; i < ISP_PRERAW_VIRT_MAX; i++) {
