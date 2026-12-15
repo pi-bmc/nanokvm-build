@@ -5,6 +5,9 @@ on:
     # "**", not "*": in a branch filter "*" stops at "/", so every
     # feature/topic branch (feat/..., refactor/...) silently never built.
     branches: ["**"]
+    # A version tag builds and publishes a release (see the publish job).
+    # paths-ignore is not applied to tag pushes.
+    tags: ["v*"]
     paths-ignore: ["**.md", "docs/**"]
   pull_request:
     paths-ignore: ["**.md", "docs/**"]
@@ -138,7 +141,7 @@ jobs:
         run: bash .github/scripts/yocto-cache.sh save sstate downloads
       - name: Upload image artifacts
         if: success()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: nanokvm-sd-image
           if-no-files-found: error
@@ -150,3 +153,34 @@ jobs:
             ${{ env.KAS_BUILD_DIR }}/tmp-musl/deploy/images/*/boot_*.itb
             ${{ env.KAS_BUILD_DIR }}/tmp-musl/deploy/images/*/boot.scr
             ${{ env.KAS_BUILD_DIR }}/tmp-musl/deploy/images/*/uboot-env.bin
+
+  # ── Stage 4: Publish ─────────────────────────────────────────────────────────
+  # A v* tag becomes a GitHub release; a push to the default branch replaces
+  # the rolling "edge" prerelease. Other branches and PRs keep only the
+  # workflow artifact above. See .github/scripts/publish-release.sh.
+  publish:
+    needs: [image]
+    if: >-
+      github.event_name != 'pull_request' && (
+        startsWith(github.ref, 'refs/tags/v') ||
+        github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    # One publisher at a time, across refs: the edge release is shared state.
+    concurrency:
+      group: yocto-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v8
+        with:
+          name: nanokvm-sd-image
+          path: ${{ runner.temp }}/image
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: bash .github/scripts/publish-release.sh "${{ runner.temp }}/image"
