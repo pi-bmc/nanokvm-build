@@ -19,3 +19,15 @@ local_conf_header:
     INHERIT += "rm_work"
     # Mirror tarballs would double the downloads cache pushed to GHCR.
     BB_GENERATE_MIRROR_TARBALLS = "0"
+    # Fetch from the Yocto Project's source mirror before upstream. CI run #47
+    # spent time on fetch failures from gmplib.org, ftpmirror.gnu.org,
+    # savannah, sourceware and etalabs (musl), and on zlib.net and pigz
+    # serving tarballs that fail their checksums -- all of which the same
+    # mirror then served. Only bitbake's fetcher reads the mirror variables,
+    # not any task's own code, so they stay out of task signatures: task
+    # hashes are identical with and without these lines (checked on
+    # zlib-native and linux-sophgo), and cached sstate stays valid. Sources
+    # the mirror does not carry (the stable kernel, nanokvm-app) fall
+    # through to upstream.
+    INHERIT += "own-mirrors"
+    SOURCE_MIRROR_URL = "https://downloads.yoctoproject.org/mirror/sources/"

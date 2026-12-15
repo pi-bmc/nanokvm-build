@@ -52,7 +52,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/yocto-setup
       - name: Build cross-toolchain
         run: bash .github/scripts/yocto-build.sh sstate shell "$KAS_CONFIG" -c "bitbake gcc-runtime"
@@ -68,7 +68,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/yocto-setup
       - name: Build Linux kernel
         run: bash .github/scripts/yocto-build.sh sstate-kernel shell "$KAS_CONFIG" -c "bitbake linux-sophgo"
@@ -84,7 +84,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/yocto-setup
       - name: Build bootloader (u-boot + FIP)
         run: bash .github/scripts/yocto-build.sh sstate-bootloader shell "$KAS_CONFIG" -c "bitbake u-boot"
@@ -100,7 +100,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: ./.github/actions/yocto-setup
       - name: Build userspace packages
         run: |
@@ -120,7 +120,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 355
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       # Base tags first, then each stage's on top. Successive extractions into
       # the same SSTATE_DIR are safe: sstate objects are content-addressed, so
       # a name present twice has identical contents and the union accumulates.
@@ -138,7 +138,7 @@ jobs:
         run: bash .github/scripts/yocto-cache.sh save sstate downloads
       - name: Upload image artifacts
         if: success()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: nanokvm-sd-image
           if-no-files-found: error
