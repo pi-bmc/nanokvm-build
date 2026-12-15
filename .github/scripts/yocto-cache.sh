@@ -82,10 +82,13 @@ save_tag() {
   # Atomic rename so oras always pushes a complete archive named ${archive}
   # (the basename becomes the layer title used by restore).
   mv -f "${staged}" "${final}"
-  if oras push "${CACHE_IMAGE}:${tag}" \
+  # Pushed from inside ${TMP} by its bare name: oras refuses absolute paths
+  # ("absolute file path detected"), and the name it is given becomes the
+  # layer title that restore_tag looks for.
+  if (cd "${TMP}" && oras push "${CACHE_IMAGE}:${tag}" \
         --annotation "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY:-}" \
         --annotation "org.opencontainers.image.description=Yocto ${tag} cache" \
-        "${final}:${MEDIA_TYPE}"; then
+        "${archive}:${MEDIA_TYPE}"); then
     echo "pushed ${tag}"
   else
     echo "push of ${tag} failed; will retry on next checkpoint/final save"

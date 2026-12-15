@@ -1,0 +1,75 @@
+name: Yocto build setup
+description: >
+  Prepare a runner for a kas/bitbake build of this repo: disk space, host
+  tools, a build directory on the runner's scratch disk, and the GHCR caches.
+
+inputs:
+  restore:
+    description: Space-separated cache tags to restore (see .github/scripts/yocto-cache.sh).
+    required: false
+    default: sstate downloads
+
+runs:
+  using: composite
+  steps:
+    - name: Free up disk space
+      uses: jlumbroso/free-disk-space@main
+      with:
+        tool-cache: false
+        android: true
+        dotnet: true
+        haskell: true
+        large-packages: true
+        docker-images: true
+        swap-storage: true
+
+    # The build lives on the runner's scratch disk (/mnt) when it has room:
+    # / has ~30-45 GB free even after the cleanup above, which a cold build
+    # with its download and sstate caches outgrows. TOPDIR, DL_DIR and
+    # SSTATE_DIR all follow KAS_BUILD_DIR (see .github/kas-ci.yml).
+    - name: Choose build directory
+      shell: bash
+      run: |
+        set -euo pipefail
+        root="${GITHUB_WORKSPACE}/build"
+        if [ -d /mnt ] && [ "$(df --output=avail -BG /mnt | tail -n1 | tr -dc 0-9)" -ge 40 ]; then
+          sudo mkdir -p /mnt/yocto-build
+          sudo chown "$(id -u):$(id -g)" /mnt/yocto-build
+          root=/mnt/yocto-build
+        fi
+        mkdir -p "${root}/downloads" "${root}/sstate-cache"
+        {
+          echo "KAS_BUILD_DIR=${root}"
+          echo "DL_DIR=${root}/downloads"
+          echo "SSTATE_DIR=${root}/sstate-cache"
+        } >> "${GITHUB_ENV}"
+        df -h / /mnt 2>/dev/null || df -h /
+
+    - name: Install host tools
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update -qq
+        sudo apt-get install -y -qq --no-install-recommends \
+          build-essential chrpath cpio diffstat file gawk git lz4 python3 \
+          python3-pip pipx socat texinfo unzip wget xz-utils zstd \
+          bison flex bc libssl-dev libgnutls28-dev device-tree-compiler
+        # Pinned to the version used for local builds; Ubuntu's packaged kas
+        # trails it by several releases.
+        pipx install kas==5.4
+        echo "${HOME}/.local/bin" >> "${GITHUB_PATH}"
+        # bitbake runs tasks in unprivileged user namespaces.
+        sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+    - name: Set up oras
+      uses: oras-project/setup-oras@v1
+
+    - name: Log in to GHCR
+      if: env.CACHE_ENABLED == 'true'
+      shell: bash
+      run: echo "${{ github.token }}" | oras login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+    - name: Restore Yocto OCI caches
+      if: env.CACHE_ENABLED == 'true'
+      shell: bash
+      run: bash "${GITHUB_WORKSPACE}/.github/scripts/yocto-cache.sh" restore ${{ inputs.restore }} || true

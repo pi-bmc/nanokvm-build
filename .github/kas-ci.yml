@@ -1,0 +1,21 @@
+# kas overlay for GitHub Actions: kas build kas.yml:.github/kas-ci.yml
+#
+# kas.yml points DL_DIR and SSTATE_DIR at /opt/yocto, the shared cache on a
+# developer workstation. A runner has no such directory, and the workflow
+# caches the build directory's own downloads/ and sstate-cache/ to GHCR, so
+# CI points both back under TOPDIR. kas writes local_conf_header entries
+# sorted by key, so "zz-ci" lands after "nanokvm" and these assignments win.
+
+header:
+  version: 14
+
+local_conf_header:
+  zz-ci: |
+    DL_DIR = "${TOPDIR}/downloads"
+    SSTATE_DIR = "${TOPDIR}/sstate-cache"
+    # A runner has ~70 GB of scratch; a full build's work trees do not fit
+    # beside the caches without deleting each recipe's work dir once its
+    # output is in sstate.
+    INHERIT += "rm_work"
+    # Mirror tarballs would double the downloads cache pushed to GHCR.
+    BB_GENERATE_MIRROR_TARBALLS = "0"

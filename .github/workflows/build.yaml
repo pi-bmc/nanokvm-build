@@ -2,10 +2,18 @@ name: Yocto CI Build
 
 on:
   push:
-    branches: ["*"]
+    # "**", not "*": in a branch filter "*" stops at "/", so every
+    # feature/topic branch (feat/..., refactor/...) silently never built.
+    branches: ["**"]
+    paths-ignore: ["**.md", "docs/**"]
   pull_request:
-    branches: ["*"]
+    paths-ignore: ["**.md", "docs/**"]
   workflow_dispatch:
+    inputs:
+      budget_minutes:
+        description: Minutes each job may spend in bitbake before saving sstate and stopping.
+        required: false
+        default: "290"
 
 # Needed to push the Yocto OCI caches (sstate + downloads) to GHCR.
 permissions:
@@ -23,19 +31,18 @@ env:
   # Non-expiring OCI cache stored as GHCR artifacts. Unlike actions/cache,
   # GHCR packages do not expire after 7 days and are not subject to the 10 GB
   # repo cache limit, so builds can always be resumed from prior sstate.
+  # (KAS_BUILD_DIR, DL_DIR and SSTATE_DIR are set by the yocto-setup action.)
   CACHE_IMAGE: ghcr.io/${{ github.repository }}/yocto-cache
-  # Must match DL_DIR / SSTATE_DIR from kas.yml (TOPDIR = <workspace>/build).
-  DL_DIR: ${{ github.workspace }}/build/downloads
-  SSTATE_DIR: ${{ github.workspace }}/build/sstate-cache
   # Cache push/pull needs a write-capable token; fork PRs only get a read-only
   # one, so caching is disabled there (the build still runs, just uncached).
-  CACHE_ENABLED: ${{ github.event_name != 'pull_request' }}
+  CACHE_ENABLED: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
   # How often to checkpoint sstate to the registry during the build so progress
   # survives a cancellation that interrupts the final save.
   CACHE_CHECKPOINT_INTERVAL_SECONDS: "1200"
-
-# ── Shared setup steps (repeated per job — GHA composite actions can't use
-#    third-party `uses:` or access secrets directly, so we duplicate).       ──
+  # See .github/scripts/yocto-build.sh: bitbake is stopped after this long so
+  # the save step still fits in the 6-hour job limit.
+  YOCTO_BUILD_BUDGET_MINUTES: ${{ inputs.budget_minutes || '290' }}
+  KAS_CONFIG: kas.yml:.github/kas-ci.yml
 
 jobs:
   # ── Stage 1: Cross-toolchain ─────────────────────────────────────────────────
@@ -43,61 +50,15 @@ jobs:
   # sstate so they skip this expensive step on cache hits.
   toolchain:
     runs-on: ubuntu-latest
+    timeout-minutes: 355
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Free up disk space
-        uses: jlumbroso/free-disk-space@main
-        with:
-          tool-cache: false
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: true
-
-      - name: Cache and install build dependencies
-        uses: awalsh128/cache-apt-pkgs-action@latest
-        with:
-          packages: build-essential git bison flex bc libssl-dev libgnutls28-dev device-tree-compiler kas chrpath diffstat zstd
-          version: 1.0
-
-      - name: Disable AppArmor unprivileged user namespace restriction
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-
-      - name: Set up oras
-        uses: oras-project/setup-oras@v1
-
-      - name: Log in to GHCR
-        if: env.CACHE_ENABLED == 'true'
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u ${{ github.actor }} --password-stdin
-
-      - name: Create cache directories
-        run: mkdir -p "$DL_DIR" "$SSTATE_DIR"
-
-      - name: Restore Yocto OCI caches
-        if: env.CACHE_ENABLED == 'true'
-        continue-on-error: true
-        run: bash "${GITHUB_WORKSPACE}/.github/scripts/yocto-cache.sh" restore sstate downloads
-
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/yocto-setup
       - name: Build cross-toolchain
-        run: |
-          set -uo pipefail
-          checkpoint_pid=""
-          if [ "${CACHE_ENABLED}" = "true" ]; then
-            (while sleep "${CACHE_CHECKPOINT_INTERVAL_SECONDS}"; do
-               bash "${GITHUB_WORKSPACE}/.github/scripts/yocto-cache.sh" save sstate || true
-             done) &
-            checkpoint_pid=$!
-            trap '[ -n "${checkpoint_pid}" ] && kill "${checkpoint_pid}" 2>/dev/null || true' EXIT INT TERM
-          fi
-          kas shell kas.yml -c "bitbake gcc-runtime"
-
+        run: bash .github/scripts/yocto-build.sh sstate shell "$KAS_CONFIG" -c "bitbake gcc-runtime"
       - name: Save Yocto OCI caches
         if: ${{ always() && env.CACHE_ENABLED == 'true' }}
-        run: bash "${GITHUB_WORKSPACE}/.github/scripts/yocto-cache.sh" save sstate downloads
+        run: bash .github/scripts/yocto-cache.sh save sstate downloads
 
   # ── Stage 2a: Linux kernel ───────────────────────────────────────────────────
   # Runs in parallel with bootloader and packages once the toolchain sstate is
@@ -105,273 +66,87 @@ jobs:
   kernel:
     needs: [toolchain]
     runs-on: ubuntu-latest
+    timeout-minutes: 355
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Free up disk space
-        uses: jlumbroso/free-disk-space@main
-        with:
-          tool-cache: false
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: true
-
-      - name: Cache and install build dependencies
-        uses: awalsh128/cache-apt-pkgs-action@latest
-        with:
-          packages: build-essential git bison flex bc libssl-dev libgnutls28-dev device-tree-compiler kas chrpath diffstat zstd
-          version: 1.0
-
-      - name: Disable AppArmor unprivileged user namespace restriction
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-
-      - name: Set up oras
-        uses: oras-project/setup-oras@v1
-
-      - name: Log in to GHCR
-        if: env.CACHE_ENABLED == 'true'
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u ${{ github.actor }} --password-stdin
-
-      - name: Create cache directories
-        run: mkdir -p "$DL_DIR" "$SSTATE_DIR"
-
-      - name: Restore Yocto OCI caches
-        if: env.CACHE_ENABLED == 'true'
-        continue-on-error: true
-        run: bash "${GITHUB_WORKSPACE}/.github/scripts/yocto-cache.sh" restore sstate downloads
-
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/yocto-setup
       - name: Build Linux kernel
-        run: |
-          set -uo pipefail
-          checkpoint_pid=""
-          if [ "${CACHE_ENABLED}" = "true" ]; then
-            (while sleep "${CACHE_CHECKPOINT_INTERVAL_SECONDS}"; do
-               bash "${GITHUB_WORKSPACE}/.github/scripts/yocto-cache.sh" save sstate-kernel || true
-             done) &
-            checkpoint_pid=$!
-            trap '[ -n "${checkpoint_pid}" ] && kill "${checkpoint_pid}" 2>/dev/null || true' EXIT INT TERM
-          fi
-          kas shell kas.yml -c "bitbake linux-sophgo"
-
+        run: bash .github/scripts/yocto-build.sh sstate-kernel shell "$KAS_CONFIG" -c "bitbake linux-sophgo"
       - name: Save Yocto OCI caches
         if: ${{ always() && env.CACHE_ENABLED == 'true' }}
-        run: bash "${GITHUB_WORKSPACE}/.github/scripts/yocto-cache.sh" save sstate-kernel downloads-kernel
+        run: bash .github/scripts/yocto-cache.sh save sstate-kernel downloads-kernel
 
   # ── Stage 2b: Bootloader ─────────────────────────────────────────────────────
-  # Builds u-boot (mainline, meta-sophgo/recipes-bsp/u-boot/u-boot_2026.07.bb --
-  # the recipe was renamed from u-boot-sophgo when the board moved to mainline
-  # U-Boot; fip.bin / boot.sd come from the recipe's deploy tasks). Saves to
-  # :sstate-bootloader.
+  # Mainline U-Boot (meta-sophgo/recipes-bsp/u-boot/u-boot_2026.07.bb); fip.bin
+  # and boot.sd come from the recipe's deploy tasks. Saves to :sstate-bootloader.
   bootloader:
     needs: [toolchain]
     runs-on: ubuntu-latest
+    timeout-minutes: 355
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Free up disk space
-        uses: jlumbroso/free-disk-space@main
-        with:
-          tool-cache: false
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: true
-
-      - name: Cache and install build dependencies
-        uses: awalsh128/cache-apt-pkgs-action@latest
-        with:
-          packages: build-essential git bison flex bc libssl-dev libgnutls28-dev device-tree-compiler kas chrpath diffstat zstd
-          version: 1.0
-
-      - name: Disable AppArmor unprivileged user namespace restriction
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-
-      - name: Set up oras
-        uses: oras-project/setup-oras@v1
-
-      - name: Log in to GHCR
-        if: env.CACHE_ENABLED == 'true'
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u ${{ github.actor }} --password-stdin
-
-      - name: Create cache directories
-        run: mkdir -p "$DL_DIR" "$SSTATE_DIR"
-
-      - name: Restore Yocto OCI caches
-        if: env.CACHE_ENABLED == 'true'
-        continue-on-error: true
-        run: bash "${GITHUB_WORKSPACE}/.github/scripts/yocto-cache.sh" restore sstate downloads
-
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/yocto-setup
       - name: Build bootloader (u-boot + FIP)
-        run: |
-          set -uo pipefail
-          checkpoint_pid=""
-          if [ "${CACHE_ENABLED}" = "true" ]; then
-            (while sleep "${CACHE_CHECKPOINT_INTERVAL_SECONDS}"; do
-               bash "${GITHUB_WORKSPACE}/.github/scripts/yocto-cache.sh" save sstate-bootloader || true
-             done) &
-            checkpoint_pid=$!
-            trap '[ -n "${checkpoint_pid}" ] && kill "${checkpoint_pid}" 2>/dev/null || true' EXIT INT TERM
-          fi
-          kas shell kas.yml -c "bitbake u-boot"
-
+        run: bash .github/scripts/yocto-build.sh sstate-bootloader shell "$KAS_CONFIG" -c "bitbake u-boot"
       - name: Save Yocto OCI caches
         if: ${{ always() && env.CACHE_ENABLED == 'true' }}
-        run: bash "${GITHUB_WORKSPACE}/.github/scripts/yocto-cache.sh" save sstate-bootloader downloads-bootloader
+        run: bash .github/scripts/yocto-cache.sh save sstate-bootloader downloads-bootloader
 
   # ── Stage 2c: Userspace packages ─────────────────────────────────────────────
-  # Builds all NanoKVM application and BSP packages without assembling the final
-  # image. Saves to :sstate-packages.
+  # Builds the NanoKVM application and BSP packages without assembling the
+  # final image. Saves to :sstate-packages.
   packages:
     needs: [toolchain]
     runs-on: ubuntu-latest
+    timeout-minutes: 355
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Free up disk space
-        uses: jlumbroso/free-disk-space@main
-        with:
-          tool-cache: false
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: true
-
-      - name: Cache and install build dependencies
-        uses: awalsh128/cache-apt-pkgs-action@latest
-        with:
-          packages: build-essential git bison flex bc libssl-dev libgnutls28-dev device-tree-compiler kas chrpath diffstat zstd
-          version: 1.0
-
-      - name: Disable AppArmor unprivileged user namespace restriction
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-
-      - name: Set up oras
-        uses: oras-project/setup-oras@v1
-
-      - name: Log in to GHCR
-        if: env.CACHE_ENABLED == 'true'
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u ${{ github.actor }} --password-stdin
-
-      - name: Create cache directories
-        run: mkdir -p "$DL_DIR" "$SSTATE_DIR"
-
-      - name: Restore Yocto OCI caches
-        if: env.CACHE_ENABLED == 'true'
-        continue-on-error: true
-        run: bash "${GITHUB_WORKSPACE}/.github/scripts/yocto-cache.sh" restore sstate downloads
-
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/yocto-setup
       - name: Build userspace packages
         run: |
-          set -uo pipefail
-          checkpoint_pid=""
-          if [ "${CACHE_ENABLED}" = "true" ]; then
-            (while sleep "${CACHE_CHECKPOINT_INTERVAL_SECONDS}"; do
-               bash "${GITHUB_WORKSPACE}/.github/scripts/yocto-cache.sh" save sstate-packages || true
-             done) &
-            checkpoint_pid=$!
-            trap '[ -n "${checkpoint_pid}" ] && kill "${checkpoint_pid}" 2>/dev/null || true' EXIT INT TERM
-          fi
-          kas shell kas.yml -c "bitbake \
-            nanokvm-server nanokvm-gadget nanokvm-boot-health \
-            soph-media"
-
+          bash .github/scripts/yocto-build.sh sstate-packages shell "$KAS_CONFIG" -c \
+            "bitbake nanokvm-server nanokvm-gadget nanokvm-boot-health soph-media"
       - name: Save Yocto OCI caches
         if: ${{ always() && env.CACHE_ENABLED == 'true' }}
-        run: bash "${GITHUB_WORKSPACE}/.github/scripts/yocto-cache.sh" save sstate-packages downloads-packages
+        run: bash .github/scripts/yocto-cache.sh save sstate-packages downloads-packages
 
   # ── Stage 3: Final image ──────────────────────────────────────────────────────
-  # Merges all per-layer sstate caches and assembles the final WIC image.
-  # On a warm cache almost all tasks are sstate hits; only image rootfs assembly
-  # and WIC creation run live.  Saves a merged :sstate back so the next run's
-  # toolchain job restores the full picture in one shot.
+  # Merges all per-stage sstate caches and assembles the final WIC image. On a
+  # warm cache almost every task is an sstate hit; only rootfs assembly and WIC
+  # creation run live. Saves a merged :sstate so the next run's toolchain job
+  # restores the full picture in one pull.
   image:
     needs: [kernel, bootloader, packages]
     runs-on: ubuntu-latest
+    timeout-minutes: 355
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Free up disk space
-        uses: jlumbroso/free-disk-space@main
+      - uses: actions/checkout@v4
+      # Base tags first, then each stage's on top. Successive extractions into
+      # the same SSTATE_DIR are safe: sstate objects are content-addressed, so
+      # a name present twice has identical contents and the union accumulates.
+      - uses: ./.github/actions/yocto-setup
         with:
-          tool-cache: false
-          android: true
-          dotnet: true
-          haskell: true
-          large-packages: true
-          docker-images: true
-          swap-storage: true
-
-      - name: Cache and install build dependencies
-        uses: awalsh128/cache-apt-pkgs-action@latest
-        with:
-          packages: build-essential git bison flex bc libssl-dev libgnutls28-dev device-tree-compiler kas chrpath diffstat zstd
-          version: 1.0
-
-      - name: Disable AppArmor unprivileged user namespace restriction
-        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-
-      - name: Set up oras
-        uses: oras-project/setup-oras@v1
-
-      - name: Log in to GHCR
-        if: env.CACHE_ENABLED == 'true'
-        run: echo "${{ secrets.GITHUB_TOKEN }}" | oras login ghcr.io -u ${{ github.actor }} --password-stdin
-
-      - name: Create cache directories
-        run: mkdir -p "$DL_DIR" "$SSTATE_DIR"
-
-      - name: Restore all Yocto OCI caches
-        if: env.CACHE_ENABLED == 'true'
-        continue-on-error: true
-        # Restore base sstate first, then merge each per-layer tag on top.
-        # Successive tar extractions into the same SSTATE_DIR are safe: files
-        # with the same content-addressed name are overwritten identically and
-        # new files accumulate, giving the union of all layers' sstate.
-        run: |
-          bash "${GITHUB_WORKSPACE}/.github/scripts/yocto-cache.sh" restore \
-            sstate              downloads \
-            sstate-kernel       downloads-kernel \
-            sstate-bootloader   downloads-bootloader \
-            sstate-packages     downloads-packages
-
+          restore: >-
+            sstate downloads
+            sstate-kernel downloads-kernel
+            sstate-bootloader downloads-bootloader
+            sstate-packages downloads-packages
       - name: Build final image
-        run: |
-          set -uo pipefail
-          checkpoint_pid=""
-          if [ "${CACHE_ENABLED}" = "true" ]; then
-            (while sleep "${CACHE_CHECKPOINT_INTERVAL_SECONDS}"; do
-               bash "${GITHUB_WORKSPACE}/.github/scripts/yocto-cache.sh" save sstate || true
-             done) &
-            checkpoint_pid=$!
-            trap '[ -n "${checkpoint_pid}" ] && kill "${checkpoint_pid}" 2>/dev/null || true' EXIT INT TERM
-          fi
-          kas build kas.yml
-
-      # Save the fully merged sstate back to :sstate so future runs' toolchain
-      # job restores a complete cache in a single pull.
+        run: bash .github/scripts/yocto-build.sh sstate build "$KAS_CONFIG"
       - name: Save merged Yocto OCI caches
         if: ${{ always() && env.CACHE_ENABLED == 'true' }}
-        run: bash "${GITHUB_WORKSPACE}/.github/scripts/yocto-cache.sh" save sstate downloads
-
+        run: bash .github/scripts/yocto-cache.sh save sstate downloads
       - name: Upload image artifacts
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: nanokvm-sd-image
-          if-no-files-found: warn
+          if-no-files-found: error
           path: |
-            build/tmp-musl/deploy/images/**/*.wic
-            build/tmp-musl/deploy/images/**/*.wic.xz
-            build/tmp-musl/deploy/images/**/fip.bin
-            build/tmp-musl/deploy/images/**/boot.sd
+            ${{ env.KAS_BUILD_DIR }}/tmp-musl/deploy/images/*/*.rootfs-*.wic.xz
+            ${{ env.KAS_BUILD_DIR }}/tmp-musl/deploy/images/*/*.rootfs-*.wic.bmap
+            ${{ env.KAS_BUILD_DIR }}/tmp-musl/deploy/images/*/*.rootfs-*.update.tar.gz
+            ${{ env.KAS_BUILD_DIR }}/tmp-musl/deploy/images/*/fip.bin
+            ${{ env.KAS_BUILD_DIR }}/tmp-musl/deploy/images/*/boot_*.itb
+            ${{ env.KAS_BUILD_DIR }}/tmp-musl/deploy/images/*/boot.scr
+            ${{ env.KAS_BUILD_DIR }}/tmp-musl/deploy/images/*/uboot-env.bin
